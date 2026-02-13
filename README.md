@@ -25,20 +25,126 @@ Pinned to commit `a4bcdc7c27` (submodule in `tt-metal/`).
 
 ## Environment Setup
 
-Requires Linux x86_64 (Ubuntu 22.04). On macOS, use UTM/QEMU to run an Ubuntu VM.
+Requires Linux x86_64 (Ubuntu 22.04). On macOS, use QEMU to emulate x86_64.
 
-### UTM/QEMU VM Setup (macOS)
+### QEMU VM Setup (macOS Apple Silicon)
 
-1. Download [Ubuntu 22.04 Server cloud image (amd64)](https://cloud-images.ubuntu.com/jammy/current/)
-2. In UTM: **New VM** > **Emulate** > **Linux** > select image
-   - Allocate 8+ GB RAM, 4+ CPU cores, 60+ GB disk
-   - Use `-cpu max` for QEMU (required for AVX2 support)
-3. Configure networking (port forwarding: host 2222 -> guest 22)
+tt-metal requires x86_64 Linux. On macOS with Apple Silicon, we use QEMU to emulate an x86_64 Ubuntu VM with cloud-init for automated provisioning.
+
+#### 1. Install QEMU
+
+```bash
+brew install qemu
+```
+
+#### 2. Download Ubuntu 22.04 cloud image
+
+```bash
+mkdir -p vm && cd vm
+wget https://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-amd64.img
+# Rename for convenience
+mv jammy-server-cloudimg-amd64.img ubuntu-22.04-server-cloudimg-amd64.img
+# Resize disk to 80GB (default cloud image is ~2GB)
+qemu-img resize ubuntu-22.04-server-cloudimg-amd64.img 80G
+```
+
+#### 3. Create cloud-init files
+
+Create `vm/meta-data`:
+```yaml
+instance-id: tt-metal-vm
+local-hostname: tt-metal-vm
+```
+
+Create `vm/user-data`:
+```yaml
+#cloud-config
+hostname: tt-metal-vm
+manage_etc_hosts: true
+
+users:
+  - name: user
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    lock_passwd: false
+    plain_text_passwd: user
+    ssh_authorized_keys:
+      - <your-ssh-public-key>
+
+ssh_pwauth: true
+
+growpart:
+  mode: auto
+  devices: ['/']
+
+package_update: true
+packages:
+  - openssh-server
+
+runcmd:
+  - systemctl enable ssh
+  - systemctl start ssh
+```
+
+#### 4. Create cloud-init seed ISO
+
+```bash
+cd vm
+# On macOS:
+hdiutil makehybrid -o seed.iso -hfs -joliet -iso -default-volume-name cidata \
+  <(mktemp -d) || \
+# Alternative using mkisofs/genisoimage (install via brew):
+mkisofs -output seed.iso -volid cidata -joliet -rock user-data meta-data
+```
+
+Or more reliably:
+```bash
+# Create a temp dir with the cloud-init files
+mkdir -p /tmp/cidata
+cp user-data meta-data /tmp/cidata/
+hdiutil makehybrid -o seed.iso -joliet -iso -default-volume-name cidata /tmp/cidata/
+```
+
+#### 5. Launch the VM
+
+```bash
+cd vm
+qemu-system-x86_64 \
+  -machine q35 \
+  -cpu max \
+  -smp 4 \
+  -m 8G \
+  -drive file=ubuntu-22.04-server-cloudimg-amd64.img,format=qcow2,if=virtio \
+  -drive file=seed.iso,format=raw,if=virtio \
+  -netdev user,id=net0,hostfwd=tcp::2222-:22 \
+  -device virtio-net-pci,netdev=net0 \
+  -display none \
+  -serial null \
+  -daemonize \
+  -pidfile qemu.pid
+```
+
+Key flags:
+- **`-cpu max`**: Exposes all CPU features including AVX2 (required — tt-metal is compiled with `-march=x86-64-v3`)
+- **`-smp 4 -m 8G`**: 4 CPU cores, 8GB RAM (minimum for building tt-metal)
+- **`hostfwd=tcp::2222-:22`**: Forward host port 2222 to guest SSH port 22
+- **`-daemonize`**: Run in background, PID saved to `qemu.pid`
+
+#### 6. SSH into the VM
+
+```bash
+# Wait ~60s for first boot + cloud-init to complete
+ssh -p 2222 user@localhost
+# Or with key:
+ssh -i ~/.ssh/your_key -p 2222 user@localhost
+```
+
+> **Performance note**: QEMU x86_64 emulation on ARM is ~10-20x slower than native. Building tt-metal takes several hours. Building our project takes seconds.
 
 ### Install Dependencies (in VM)
 
 ```bash
-# Add LLVM repo for clang-20
+# Add LLVM repo for clang-20 (tt-metal HEAD requires clang-20)
 wget https://apt.llvm.org/llvm.sh && chmod +x llvm.sh && sudo ./llvm.sh 20
 
 # Install build dependencies
@@ -47,7 +153,7 @@ sudo apt update && sudo apt install -y git ninja-build \
   libhwloc-dev libnuma-dev libboost-dev libtbb-dev \
   libcapstone-dev pkg-config python3-dev python3-pip python3-venv wget curl
 
-# Install cmake >= 3.24 (Ubuntu 22.04 ships 3.22)
+# Install cmake >= 3.24 (Ubuntu 22.04 ships 3.22, tt-metal needs 3.24+)
 pip3 install cmake --upgrade
 export PATH=~/.local/bin:$PATH
 ```
@@ -60,7 +166,7 @@ git clone <repo-url> tt_take_home_task
 cd tt_take_home_task
 git submodule update --init --recursive
 
-# Build tt-metal (takes a while)
+# Build tt-metal (takes a long time under QEMU emulation)
 cd tt-metal
 ./build_metal.sh --without-python-bindings
 cd ..
@@ -75,20 +181,45 @@ cmake -B build \
 cmake --build build -j$(nproc)
 ```
 
+**Why clang-20?** tt-metal HEAD uses the `x86_64-linux-clang-20-libstdcpp` toolchain. GCC 11 (Ubuntu 22.04 default) fails to compile tt-metal's `reflect` library headers.
+
+**Why `-DTT-Metalium_DIR`?** The cmake package config is installed to `build_Release/lib/cmake/tt-metalium/`, and `find_package` needs to be pointed there explicitly.
+
 ## Simulator Setup (ttsim)
 
-Download the prebuilt ttsim simulator binary from [ttsim releases](https://github.com/tenstorrent/ttsim/releases):
+The [ttsim](https://github.com/tenstorrent/ttsim) simulator allows running tt-metal programs without Tenstorrent hardware. It provides a `libttsim.so` shared library that emulates a Wormhole or Blackhole chip.
+
+### How it works
+
+tt-metal checks the `TT_METAL_SIMULATOR` environment variable at startup. If set to a path ending in `.so`, it:
+1. Loads `libttsim.so` as a simulation backend
+2. Looks for `soc_descriptor.yaml` in the **same directory** as the `.so` file
+3. Creates a `SimulationChip` instead of connecting to real PCIe hardware
+
+### Setup
+
+Download the prebuilt ttsim binary from [ttsim releases](https://github.com/tenstorrent/ttsim/releases):
 
 ```bash
 mkdir -p sim
 
-# Download libttsim for Wormhole_B0
+# Download libttsim for Wormhole_B0 (162KB prebuilt binary)
 wget -O sim/libttsim.so \
   https://github.com/tenstorrent/ttsim/releases/download/v1.3.4/libttsim_wh.so
 
-# Copy the SOC descriptor (must be named exactly soc_descriptor.yaml)
+# Copy the SOC descriptor — must be named exactly "soc_descriptor.yaml"
 cp tt-metal/tt_metal/soc_descriptors/wormhole_b0_80_arch.yaml sim/soc_descriptor.yaml
 ```
+
+### Key environment variables
+
+| Variable | Purpose | Example |
+|----------|---------|---------|
+| `TT_METAL_SIMULATOR` | Path to `libttsim.so` — enables simulator mode | `$(pwd)/sim/libttsim.so` |
+| `TT_METAL_SIMULATOR_HOME` | Directory containing simulator files | `$(pwd)/sim` |
+| `TT_METAL_SLOW_DISPATCH_MODE` | Use slow dispatch (required for simulator) | `1` |
+| `TT_METAL_RUNTIME_ROOT` | tt-metal runtime files (firmware, headers) | `$(pwd)/tt-metal/build_Release/libexec/tt-metalium` |
+| `LD_LIBRARY_PATH` | Must include `libtt_metal.so` | `$(pwd)/tt-metal/build_Release/lib` |
 
 ## Run
 
